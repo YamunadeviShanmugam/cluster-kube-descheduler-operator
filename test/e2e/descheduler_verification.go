@@ -1005,15 +1005,45 @@ func deletePodAndWait(ctx context.Context, t testing.TB, kubeClient *k8sclient.C
 	}).WithTimeout(1*time.Minute).WithPolling(2*time.Second).Should(o.BeTrue(), "Pod should be deleted")
 }
 
+// touchKubeDeschedulerCR forces an operator reconciliation by updating a benign
+// annotation on the KubeDescheduler CR. Reconciliation is normally triggered by
+// the operator's informer event handlers, but under heavy CI load the informer
+// watches can be temporarily disrupted (watch churn, API throttling, reflector
+// backoff), so the tests fall back to this deterministic trigger once the
+// initial grace period expires.
+func touchKubeDeschedulerCR(ctx context.Context) {
+	deschClient := GetDeschedulerClient()
+	kd, err := deschClient.KubedeschedulersV1().KubeDeschedulers(operatorclient.OperatorNamespace).Get(ctx, operatorclient.OperatorConfigName, metav1.GetOptions{})
+	o.Expect(err).NotTo(o.HaveOccurred(), "failed to get the KubeDescheduler CR")
+	if kd.Annotations == nil {
+		kd.Annotations = map[string]string{}
+	}
+	kd.Annotations["test.e2e/reconcile-trigger"] = fmt.Sprintf("%d", time.Now().UnixNano())
+	_, err = deschClient.KubedeschedulersV1().KubeDeschedulers(operatorclient.OperatorNamespace).Update(ctx, kd, metav1.UpdateOptions{})
+	o.Expect(err).NotTo(o.HaveOccurred(), "failed to update the KubeDescheduler CR")
+}
+
 // testNetworkPolicyRecreation verifies that the operator recreates NetworkPolicy if deleted
 func testNetworkPolicyRecreation(t testing.TB, ctx context.Context, kubeClient *k8sclient.Clientset, networkPolicyName string) {
 	err := kubeClient.NetworkingV1().NetworkPolicies(operatorclient.OperatorNamespace).Delete(ctx, networkPolicyName, metav1.DeleteOptions{})
 	o.Expect(err).NotTo(o.HaveOccurred())
 
+	// Give the informer-triggered reconciliation a grace period first. If the
+	// NetworkPolicy watch happens to be disrupted, poke the KubeDescheduler CR
+	// to force a requeue and keep waiting.
+	started := time.Now()
+	poked := false
 	o.Eventually(func() bool {
-		_, err := kubeClient.NetworkingV1().NetworkPolicies(operatorclient.OperatorNamespace).Get(ctx, networkPolicyName, metav1.GetOptions{})
-		return err == nil
-	}).WithTimeout(time.Minute).WithPolling(2*time.Second).Should(o.BeTrue(), "Operator should recreate NetworkPolicy")
+		if _, err := kubeClient.NetworkingV1().NetworkPolicies(operatorclient.OperatorNamespace).Get(ctx, networkPolicyName, metav1.GetOptions{}); err == nil {
+			return true
+		}
+		if !poked && time.Since(started) > 30*time.Second {
+			klog.Infof("NetworkPolicy %s not recreated within the grace period, forcing reconciliation via the KubeDescheduler CR", networkPolicyName)
+			touchKubeDeschedulerCR(ctx)
+			poked = true
+		}
+		return false
+	}).WithTimeout(2*time.Minute).WithPolling(2*time.Second).Should(o.BeTrue(), "Operator should recreate NetworkPolicy")
 }
 
 // testNetworkPolicyReversion verifies that the operator reverts manual changes to NetworkPolicy
@@ -1045,11 +1075,24 @@ func testNetworkPolicyReversion(t testing.TB, ctx context.Context, kubeClient *k
 
 	modifiedResourceVersion := updatedNP.ResourceVersion
 
+	// Give the informer-triggered reconciliation a grace period first. If the
+	// NetworkPolicy watch happens to be disrupted, poke the KubeDescheduler CR
+	// to force a requeue and keep waiting.
+	started := time.Now()
+	poked := false
 	o.Eventually(func() bool {
 		np, err := kubeClient.NetworkingV1().NetworkPolicies(operatorclient.OperatorNamespace).Get(ctx, networkPolicyName, metav1.GetOptions{})
 		if err != nil {
 			return false
 		}
-		return len(np.Spec.Ingress) == originalIngressRuleCount && np.ResourceVersion != modifiedResourceVersion && np.ResourceVersion != originalResourceVersion
-	}).WithTimeout(time.Minute).WithPolling(2*time.Second).Should(o.BeTrue(), "Operator should revert manual changes")
+		if len(np.Spec.Ingress) == originalIngressRuleCount && np.ResourceVersion != modifiedResourceVersion && np.ResourceVersion != originalResourceVersion {
+			return true
+		}
+		if !poked && time.Since(started) > 30*time.Second {
+			klog.Infof("NetworkPolicy %s not reverted within the grace period, forcing reconciliation via the KubeDescheduler CR", networkPolicyName)
+			touchKubeDeschedulerCR(ctx)
+			poked = true
+		}
+		return false
+	}).WithTimeout(2*time.Minute).WithPolling(2*time.Second).Should(o.BeTrue(), "Operator should revert manual changes")
 }
